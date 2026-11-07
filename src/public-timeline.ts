@@ -4,10 +4,29 @@ import type { User } from "./types";
 import { invalidProgressCount } from "./timeline-text";
 import { displayText } from "./text";
 
-const USER_AGENT = "BangumiPocket/0.12.4 (Android; personal unofficial client)";
+const USER_AGENT = "BangumiPocket/0.12.5 (Android; personal unofficial client)";
 
 const text = (element: Element | null) =>
   element?.textContent?.replace(/\s+/g, " ").trim() || "";
+
+function timelineTimestamp(stamp: string | null | undefined) {
+  const parts =
+    stamp && /^(\d{4})-(\d{1,2})-(\d{1,2}) (\d{1,2}):(\d{2})$/.exec(stamp);
+  if (!parts) return NaN;
+  const [, year, month, day, hour, minute] = parts.map(Number);
+  // Validate the calendar date too; Date.parse otherwise rolls some invalid
+  // dates into the next month. Original-site times always use UTC+8.
+  const local = new Date(Date.UTC(year, month - 1, day, hour, minute));
+  if (
+    local.getUTCFullYear() !== year ||
+    local.getUTCMonth() !== month - 1 ||
+    local.getUTCDate() !== day ||
+    local.getUTCHours() !== hour ||
+    local.getUTCMinutes() !== minute
+  )
+    return NaN;
+  return local.getTime() / 1000 - 8 * 60 * 60;
+}
 
 function subjectId(href: string | null) {
   if (!href) return undefined;
@@ -75,11 +94,7 @@ export function parsePublicTimeline(html: string, user: User): FriendEvent[] {
   for (const row of timeline.querySelectorAll("li[id^='tml_']")) {
     const id = Number(/^tml_(\d+)$/.exec(row.id)?.[1]);
     const stamp = row.querySelector(".date [title]")?.getAttribute("title");
-    // Original-site dates are displayed in UTC+8, independently of device zone.
-    const createdAt =
-      stamp && /^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(stamp)
-        ? Date.parse(stamp.replace(" ", "T") + ":00+08:00") / 1000
-        : NaN;
+    const createdAt = timelineTimestamp(stamp);
     const info = row.querySelector(".info_full, .info");
     if (
       !Number.isSafeInteger(id) ||

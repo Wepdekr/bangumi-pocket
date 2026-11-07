@@ -136,7 +136,7 @@ await page.route("**/friends-api/**", (route) => {
                 subject: { ...s, nameCN: s.name_cn },
                 collectID: 456,
                 rate: 8,
-                comment: "好友个人时间线评价",
+                comment: "好友的评价",
               },
             ],
           },
@@ -224,23 +224,34 @@ await page.route("**/friends-api/**", (route) => {
                   },
                 ]
               : []),
-            ...Array.from({ length: 14 }, (_, i) => ({
-              ...base,
-              id: 40 - i,
-              cat: 3,
-              type: i + 1,
-              memo: {
-                subject: [
-                  {
-                    subject: {
-                      ...s,
-                      id: 1000 + i,
-                      nameCN: `状态测试 ${i + 1}`,
-                    },
-                  },
-                ],
+            ...Array.from(
+              {
+                length: webExtra
+                  ? 12
+                  : singleEpisodeLayout
+                    ? 13
+                    : anomalousProgress
+                      ? 12
+                      : 14,
               },
-            })),
+              (_, i) => ({
+                ...base,
+                id: 40 - i,
+                cat: 3,
+                type: i + 1,
+                memo: {
+                  subject: [
+                    {
+                      subject: {
+                        ...s,
+                        id: 1000 + i,
+                        nameCN: `状态测试 ${i + 1}`,
+                      },
+                    },
+                  ],
+                },
+              }),
+            ),
             {
               ...base,
               id: 25,
@@ -659,9 +670,7 @@ try {
     name: "我的好友 & 同好的时间线",
     exact: true,
   });
-  await friendTimeline
-    .getByText("好友个人时间线评价", { exact: true })
-    .waitFor();
+  await friendTimeline.getByText("好友的评价", { exact: true }).waitFor();
   assert.match(personalRequests.at(-1), /\/users\/friend\/timeline\?limit=20$/);
   await friendTimeline
     .locator(".timeline-profile")
@@ -687,9 +696,7 @@ try {
     .getByText("已经看到最早的动态了。", { exact: true })
     .waitFor();
   assert.equal(
-    await friendTimeline
-      .getByText("好友个人时间线评价", { exact: true })
-      .count(),
+    await friendTimeline.getByText("好友的评价", { exact: true }).count(),
     1,
   );
   await friendTimeline
@@ -734,9 +741,7 @@ try {
   await friendTimeline
     .getByRole("button", { name: "刷新", exact: true })
     .click();
-  await friendTimeline
-    .getByText("好友个人时间线评价", { exact: true })
-    .waitFor();
+  await friendTimeline.getByText("好友的评价", { exact: true }).waitFor();
   await page.setViewportSize({ width: 320, height: 740 });
   assert.equal(
     await friendTimeline.evaluate((el) => el.scrollWidth > el.clientWidth),
@@ -748,9 +753,7 @@ try {
   await page.goBack();
   await friendTimeline.waitFor({ state: "detached" });
   await page.goForward();
-  await friendTimeline
-    .getByText("好友个人时间线评价", { exact: true })
-    .waitFor();
+  await friendTimeline.getByText("好友的评价", { exact: true }).waitFor();
   assert.equal(
     popups,
     0,

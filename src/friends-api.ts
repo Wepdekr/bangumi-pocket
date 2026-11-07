@@ -127,7 +127,7 @@ async function friendsRequest<T>(
         headers: {
           ...headers,
           "User-Agent":
-            "BangumiPocket/0.12.4 (Android; personal unofficial client)",
+            "BangumiPocket/0.12.5 (Android; personal unofficial client)",
         },
         disableRedirects: true,
         connectTimeout: 12000,
@@ -184,6 +184,30 @@ function timelineRows(data: unknown): FriendEvent[] {
   )
     throw new Error("动态资料格式发生变化，请前往原站查看。");
   return data as FriendEvent[];
+}
+
+async function mapTimelineUsers<T>(
+  ids: number[],
+  read: (id: number) => Promise<T>,
+) {
+  const results = new Array<PromiseSettledResult<T>>(ids.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(4, ids.length) }, async () => {
+      while (next < ids.length) {
+        const index = next++;
+        try {
+          results[index] = {
+            status: "fulfilled",
+            value: await read(ids[index]),
+          };
+        } catch (reason) {
+          results[index] = { status: "rejected", reason };
+        }
+      }
+    }),
+  );
+  return results;
 }
 
 export async function readUserTimeline(
@@ -251,6 +275,82 @@ export async function readFriendsTimeline(
   if (rows.length && !events.length)
     throw new Error("接口未返回好友范围的动态，请刷新或前往原站查看。");
   let warning = "";
+  let sourceHasMore = rows.length > 0;
+  if (friends.friendlist.length) {
+    // The inbox index can lag behind individual timelines. Reconcile scoped
+    // user pages on refresh AND pagination, keeping one shared ID boundary so
+    // newly recovered rows cannot make "load more" skip an unseen interval.
+    const authors = new Map<number, User>([[user.id, user]]);
+    for (const event of events)
+      if (event.user?.id === event.uid) authors.set(event.uid, event.user);
+    // The endpoint accepts a username, not a numeric user ID. Resolve every
+    // friend before reading their timeline, including friends absent from inbox.
+    const missing = new Set([...friendIDs].filter((id) => !authors.has(id)));
+    if (missing.size) {
+      try {
+        let offset = 0;
+        while (missing.size) {
+          const page = await friendsRequest<{ data: User[]; total: number }>(
+            token,
+            `/users/${encodeURIComponent(user.username)}/friends?limit=100&offset=${offset}`,
+          );
+          if (
+            !Array.isArray(page.data) ||
+            !Number.isSafeInteger(page.total) ||
+            page.total < 0 ||
+            page.data.some(
+              (author) =>
+                !Number.isSafeInteger(author.id) ||
+                typeof author.username !== "string" ||
+                !author.username,
+            )
+          )
+            throw new Error("好友资料格式发生变化");
+          for (const author of page.data)
+            if (friendIDs.has(author.id)) {
+              authors.set(author.id, author);
+              missing.delete(author.id);
+            }
+          offset += page.data.length;
+          if (!page.data.length || offset >= page.total) break;
+        }
+      } catch {
+        warning = "部分好友动态暂时无法核对，请稍后刷新重试。";
+      }
+      if (missing.size) warning = "部分好友动态暂时无法核对，请稍后刷新重试。";
+    }
+    const pages = await mapTimelineUsers([...friendIDs], async (id) => {
+      const author = authors.get(id);
+      if (!author?.username) throw new Error("缺少好友用户名");
+      const data = timelineRows(
+        await friendsRequest<unknown>(
+          token,
+          `/users/${encodeURIComponent(author.username)}/timeline?limit=20${until ? `&until=${until}` : ""}`,
+        ),
+      );
+      if (data.some((row) => row.uid !== id))
+        throw new Error("时间线用户不一致");
+      return until ? data.filter((row) => row.id < until) : data;
+    });
+    const merged = new Map(events.map((event) => [event.id, event]));
+    for (const page of pages) {
+      if (page.status === "rejected") {
+        warning = "部分好友动态暂时无法核对，请稍后刷新重试。";
+        continue;
+      }
+      sourceHasMore ||= page.value.length > 0;
+      for (const event of page.value)
+        merged.set(event.id, {
+          ...merged.get(event.id),
+          ...event,
+          user: authors.get(event.uid),
+        });
+    }
+    events = [...merged.values()];
+    events = events
+      .filter((event) => authors.has(event.uid))
+      .map((event) => ({ ...event, user: authors.get(event.uid) }));
+  }
   if (!until) {
     try {
       const original = await readPublicTimeline(user);
@@ -259,13 +359,19 @@ export async function readFriendsTimeline(
         : 0;
       events = mergePublicTimeline(events, original, user.id, boundary);
     } catch {
-      warning = "部分个人动态暂时无法核对，可稍后刷新或查看原站时间线。";
+      warning = [
+        warning,
+        "部分个人动态暂时无法核对，可稍后刷新或查看原站时间线。",
+      ]
+        .filter(Boolean)
+        .join(" ");
     }
   }
+  const page = events.sort((a, b) => b.id - a.id).slice(0, 20);
   return {
-    events: await localizePublicTimeline(events),
+    events: await localizePublicTimeline(page),
     warning,
-    cursor: rows.length ? Math.min(...rows.map((row) => row.id)) : undefined,
-    hasMore: rows.length > 0,
+    cursor: page.length ? page[page.length - 1].id : undefined,
+    hasMore: sourceHasMore || events.length > page.length,
   };
 }

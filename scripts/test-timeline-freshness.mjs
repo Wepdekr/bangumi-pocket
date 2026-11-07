@@ -34,6 +34,13 @@ await build({
   ],
 });
 await build({
+  entryPoints: ["src/friends-api.ts"],
+  bundle: true,
+  format: "iife",
+  globalName: "FriendsTimelineTest",
+  outfile: "artifacts/friends-timeline-test.js",
+});
+await build({
   stdin: {
     contents: `import React from "react"; import {createRoot} from "react-dom/client";
       import FriendsView from "./src/FriendsView"; import {syncController} from "./src/sync";
@@ -128,6 +135,51 @@ try {
   assert.equal(result.ran, false);
   assert.deepEqual(result.empty, []);
   assert.deepEqual(result.invalidLink[0].memo.subject, []);
+
+  const dates = await page.evaluate(() => {
+    const parse = (stamp) =>
+      PublicTimelineTest.parsePublicTimeline(
+        `<h1><a href="/user/tester">测试账号</a></h1><div id="timeline"><li id="tml_123"><span class="info_full">看过作品<div class="date"><span title="${stamp}">刚刚</span></div></span></li></div>`,
+        { id: 123, username: "tester" },
+      )[0]?.createdAt;
+    return [
+      "2026-11-7 15:24",
+      "2026-11-07 15:24",
+      "2026-1-7 5:04",
+      "2026-01-07 05:04",
+      "2024-2-29 00:00",
+      "2026-10-27 16:20",
+      "2026-2-29 12:00",
+      "2026-13-7 12:00",
+      "2026-11-0 12:00",
+      "2026-11-7 24:00",
+      "2026-11-7 12:60",
+    ].map((stamp) => {
+      try {
+        return { stamp, time: parse(stamp) };
+      } catch {
+        return { stamp, rejected: true };
+      }
+    });
+  });
+  for (let i = 0; i < 6; i++) {
+    assert.equal(
+      dates[i].time,
+      Date.parse(
+        [
+          "2026-11-07T15:24:00+08:00",
+          "2026-11-07T15:24:00+08:00",
+          "2026-01-07T05:04:00+08:00",
+          "2026-01-07T05:04:00+08:00",
+          "2024-02-29T00:00:00+08:00",
+          "2026-10-27T16:20:00+08:00",
+        ][i],
+      ) / 1000,
+      dates[i].stamp,
+    );
+  }
+  for (const invalid of dates.slice(6))
+    assert.equal(invalid.rejected, true, invalid.stamp);
 
   const singles = await page.evaluate(() => {
     const user = { id: 123, username: "tester", nickname: "测试账号" };
@@ -545,6 +597,220 @@ try {
   assert.equal(nativeTranslation.calls[0].headers.Authorization, undefined);
   assert.equal(nativeTranslation.calls[0].headers.Cookie, "");
   assert.equal(nativeTranslation.calls[0].disableRedirects, true);
+
+  await page.addScriptTag({ path: "artifacts/friends-timeline-test.js" });
+  const recovered = await page.evaluate(async () => {
+    const user = { id: 123, username: "tester", nickname: "测试账号" };
+    const friend = { id: 88, username: "friend", nickname: "好友" };
+    const unseen = {
+      id: 99,
+      username: "newfriend",
+      nickname: "汇总缺失的好友",
+    };
+    const event = (id, uid) => ({
+      id,
+      uid,
+      cat: 5,
+      type: 1,
+      createdAt: 1794036274,
+      replies: 0,
+      memo: { status: { tsukkomi: `动态 ${id}` } },
+    });
+    const old = [
+      { ...event(100, 123), user },
+      { ...event(99, 88), user: friend },
+    ];
+    const sources = {
+      123: [
+        ...Array.from({ length: 25 }, (_, i) => event(500 - i, 123)),
+        old[0],
+      ],
+      88: [...Array.from({ length: 40 }, (_, i) => event(600 - i, 88)), old[1]],
+      99: Array.from({ length: 3 }, (_, i) => event(700 - i, 99)),
+    };
+    const calls = [];
+    let fail = false,
+      wrong = false,
+      expired = false,
+      noFriends = false;
+    const originalFetch = window.fetch;
+    window.fetch = async (path, options) => {
+      const url = new URL(path, "https://fixture.invalid");
+      calls.push({
+        path: url.pathname,
+        query: url.search,
+        auth: options.headers?.Authorization,
+        credentials: options.credentials,
+      });
+      if (url.pathname.startsWith("/public-timeline/"))
+        return {
+          ok: true,
+          text: async () =>
+            '<h1><a href="/user/tester">测试账号</a></h1><div id="timeline"><li id="tml_705"><span class="info_full">最近补入的个人动态<div class="date"><span title="2026-11-7 15:24">刚刚</span></div></span></li></div>',
+        };
+      if (options.headers?.Authorization !== "Bearer fixture-token")
+        throw new Error("Missing authorization");
+      let status = 200,
+        data;
+      const until = Number(url.searchParams.get("until")) || Infinity;
+      if (url.pathname === "/friends-api/friendlist") {
+        status = expired ? 401 : 200;
+        data = { friendlist: noFriends ? [] : [88, 99] };
+      } else if (url.pathname === "/friends-api/timeline") {
+        if (url.searchParams.get("mode") !== "friends")
+          throw new Error("Global timeline requested");
+        data = [...old, event(1000, 77)].filter((row) => row.id < until);
+      } else if (url.pathname === "/friends-api/users/tester/friends") {
+        data = {
+          total: 3,
+          data: [
+            friend,
+            unseen,
+            { id: 77, username: "outsider", nickname: "路人" },
+          ],
+        };
+      } else {
+        const username = /^\/friends-api\/users\/([^/]+)\/timeline$/.exec(
+          url.pathname,
+        )?.[1];
+        const id = {
+          [user.username]: user.id,
+          [friend.username]: friend.id,
+          [unseen.username]: unseen.id,
+        }[username];
+        if (![123, 88, 99].includes(id))
+          throw new Error("Unexpected timeline source");
+        status = fail && id === 88 ? 503 : 200;
+        data =
+          wrong && id === 88
+            ? [event(900, 77)]
+            : sources[id].filter((row) => row.id < until).slice(0, 20);
+      }
+      return {
+        ok: status === 200,
+        status,
+        text: async () => JSON.stringify(data),
+      };
+    };
+    try {
+      const pages = [],
+        ids = [];
+      let cursor;
+      for (let index = 0; index < 10; index++) {
+        const page = await FriendsTimelineTest.readFriendsTimeline(
+          "fixture-token",
+          user,
+          cursor,
+        );
+        pages.push(page);
+        ids.push(...page.events.map((row) => row.id));
+        if (!page.hasMore) break;
+        if (!page.cursor || (cursor && page.cursor >= cursor))
+          throw new Error("Pagination stalled");
+        cursor = page.cursor;
+      }
+      unseen.username = "774952";
+      const numericName = await FriendsTimelineTest.readFriendsTimeline(
+        "fixture-token",
+        user,
+      );
+      fail = true;
+      const partial = await FriendsTimelineTest.readFriendsTimeline(
+        "fixture-token",
+        user,
+      );
+      fail = false;
+      wrong = true;
+      const wrongUser = await FriendsTimelineTest.readFriendsTimeline(
+        "fixture-token",
+        user,
+      );
+      wrong = false;
+      expired = true;
+      let rejected = false;
+      try {
+        await FriendsTimelineTest.readFriendsTimeline("fixture-token", user);
+      } catch {
+        rejected = true;
+      }
+      return {
+        pages,
+        ids,
+        expected: [
+          705,
+          ...Object.values(sources)
+            .flat()
+            .map((row) => row.id),
+        ].sort((a, b) => b - a),
+        partial,
+        numericName,
+        wrongUser,
+        rejected,
+        calls,
+      };
+    } finally {
+      window.fetch = originalFetch;
+    }
+  });
+  assert.deepEqual(
+    recovered.ids,
+    recovered.expected,
+    "A stale inbox must not hide own/friend updates or leave pagination gaps",
+  );
+  assert.equal(new Set(recovered.ids).size, recovered.ids.length);
+  assert.equal(
+    recovered.pages[0].events[0].id,
+    705,
+    "Single-digit dates must remain visible when the inbox is stale",
+  );
+  assert.equal(
+    recovered.pages[0].events.find((row) => row.uid === 99).user.username,
+    "newfriend",
+  );
+  assert.equal(
+    recovered.pages.every((page) => page.events.length <= 20),
+    true,
+  );
+  assert.equal(
+    recovered.pages.slice(0, -1).every((page) => page.warning === ""),
+    true,
+  );
+  assert.match(recovered.partial.warning, /部分好友动态/);
+  assert.equal(
+    recovered.partial.events.some((row) => row.id === 500),
+    true,
+  );
+  assert.equal(
+    recovered.wrongUser.events.some((row) => row.uid === 77),
+    false,
+  );
+  assert.match(recovered.wrongUser.warning, /部分好友动态/);
+  assert.equal(recovered.rejected, true);
+  assert.equal(
+    recovered.numericName.events.find((row) => row.uid === 99).user.username,
+    "774952",
+    "A real numeric username is allowed; it must still come from the user profile",
+  );
+  assert.equal(
+    recovered.calls.some((call) =>
+      /^\/friends-api\/users\/(123|88|99)\/timeline$/.test(call.path),
+    ),
+    false,
+    "Timeline paths must never substitute user IDs for different usernames",
+  );
+  assert.ok(
+    recovered.calls.some(
+      (call) =>
+        call.path === "/friends-api/users/friend/timeline" &&
+        call.query.includes("until="),
+    ),
+  );
+  assert.equal(
+    recovered.calls
+      .filter((call) => call.path.startsWith("/friends-api/"))
+      .every((call) => call.credentials === "omit"),
+    true,
+  );
 
   await page.setContent('<div id="root"></div>');
   await page.addScriptTag({ path: "artifacts/friend-refresh-test.js" });

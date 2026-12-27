@@ -116,9 +116,43 @@ async function friendsRequest<T>(
     Authorization: `Bearer ${token}`,
     ...(body ? { "Content-Type": "application/json" } : {}),
   };
-  let data;
-  let status;
-  try {
+  let data: unknown;
+  let status = 0;
+  const stage =
+    path === "/friendlist"
+      ? "好友列表"
+      : path.startsWith("/timeline?")
+        ? "动态列表"
+        : path.includes("/timeline?")
+          ? "个人时间线"
+          : "好友资料";
+  const signature = (error: unknown) => {
+    const detail = error as {
+      name?: unknown;
+      code?: unknown;
+      message?: unknown;
+    } | null;
+    return [detail?.name, detail?.code, detail?.message]
+      .filter((value) => typeof value === "string")
+      .join(" ");
+  };
+  const invalidData = (error: unknown) =>
+    error instanceof SyntaxError ||
+    /JSONException|JSON parse|Unexpected token/i.test(signature(error));
+  const failure = (error: unknown) => {
+    if (method !== "GET") return "表情提交未获确认，请刷新动态确认结果后重试。";
+    if (invalidData(error))
+      return `读取${stage}时返回了无法解析的数据，请稍后重试。`;
+    const reason = signature(error);
+    if (/UnknownHost|Unable to resolve host|ENOTFOUND|EAI_AGAIN/i.test(reason))
+      return `无法解析动态服务地址（${stage}），请检查网络或 DNS 后重试。`;
+    if (/SSL|TLS|Certificate|CertPath/i.test(reason))
+      return `与动态服务的安全连接失败（${stage}），请检查系统时间或网络后重试。`;
+    if (/Timeout|timed?\s*out|AbortError|ETIMEDOUT/i.test(reason))
+      return `读取${stage}超时，请稍后重试。`;
+    return `无法连接动态服务（${stage}），请检查网络后重试。`;
+  };
+  const send = async () => {
     if (Capacitor.isNativePlatform()) {
       const response = await CapacitorHttp.request({
         url: `https://next.bgm.tv/p1${path}`,
@@ -127,7 +161,7 @@ async function friendsRequest<T>(
         headers: {
           ...headers,
           "User-Agent":
-            "BangumiPocket/0.12.5 (Android; personal unofficial client)",
+            "BangumiPocket/0.12.6 (Android; personal unofficial client)",
         },
         disableRedirects: true,
         connectTimeout: 12000,
@@ -151,12 +185,19 @@ async function friendsRequest<T>(
         data = raw ? JSON.parse(raw) : undefined;
       }
     }
-  } catch {
-    throw new Error(
-      method === "GET"
-        ? "动态读取失败，请检查网络后重试。"
-        : "表情提交未获确认，请刷新动态确认结果后重试。",
-    );
+    if (typeof data === "string" && status >= 200 && status < 300)
+      data = data.trim() ? JSON.parse(data) : undefined;
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await send();
+      break;
+    } catch (error) {
+      // Read-only transport failures can be retried. Never repeat a reaction
+      // write whose result may already have reached the server.
+      if (method === "GET" && attempt === 0 && !invalidData(error)) continue;
+      throw new Error(failure(error));
+    }
   }
   if (status === 401 || status === 403)
     throw new Error("当前授权无法读取动态，请在收藏页更新官方个人令牌后重试。");
@@ -210,6 +251,39 @@ async function mapTimelineUsers<T>(
   return results;
 }
 
+function missingCollection(event: FriendEvent) {
+  return event.cat === 3 && !event.memo.subject?.length;
+}
+
+// Only request public collections for authors with blank rows on this page.
+// Match exact event IDs, without importing other activity or moving the cursor.
+async function fillMissingCollections(
+  events: FriendEvent[],
+  checkedUser?: number,
+) {
+  const authors = new Map<number, User>();
+  for (const event of events) {
+    if (
+      missingCollection(event) &&
+      event.uid !== checkedUser &&
+      event.user?.id === event.uid &&
+      event.user.username
+    )
+      authors.set(event.uid, event.user);
+  }
+  if (!authors.size) return events;
+  const replacements = new Map<number, FriendEvent>();
+  await mapTimelineUsers([...authors.keys()], async (id) => {
+    const original = await readPublicTimeline(authors.get(id)!, true);
+    const missing = events.filter(
+      (row) => row.uid === id && missingCollection(row),
+    );
+    for (const row of mergePublicTimeline(missing, original, id, Infinity))
+      if (row.memo.subject?.length) replacements.set(row.id, row);
+  });
+  return events.map((row) => replacements.get(row.id) ?? row);
+}
+
 export async function readUserTimeline(
   token: string,
   user: User,
@@ -224,7 +298,7 @@ export async function readUserTimeline(
   if (data.some((row) => row.uid !== user.id))
     throw new Error("接口返回的时间线与用户不一致，请刷新重试。");
   const rows = until ? data.filter((row) => row.id < until) : data;
-  let events = rows.map((row) => ({ ...row, user }));
+  let events: FriendEvent[] = rows.map((row) => ({ ...row, user }));
   let warning = "";
   if (!until) {
     try {
@@ -233,10 +307,12 @@ export async function readUserTimeline(
         await readPublicTimeline(user),
         user.id,
         rows.length ? Math.min(...rows.map((row) => row.id)) : 0,
-      ).map((row) => ({ ...row, user }));
+      );
     } catch {
       warning = "部分近期动态暂时无法核对，可稍后刷新或查看原站时间线。";
     }
+  } else {
+    events = await fillMissingCollections(events);
   }
   return {
     events: await localizePublicTimeline(events),
@@ -271,7 +347,9 @@ export async function readFriendsTimeline(
   const rows = until ? data.filter((row) => row.id < until) : data;
   const friendIDs = new Set(friends.friendlist);
   friendIDs.add(user.id);
-  let events = rows.filter((row) => friendIDs.has(row.uid));
+  let events = rows
+    .filter((row) => friendIDs.has(row.uid))
+    .map((row) => (row.uid === user.id ? { ...row, user } : row));
   if (rows.length && !events.length)
     throw new Error("接口未返回好友范围的动态，请刷新或前往原站查看。");
   let warning = "";
@@ -339,12 +417,21 @@ export async function readFriendsTimeline(
         continue;
       }
       sourceHasMore ||= page.value.length > 0;
-      for (const event of page.value)
+      for (const event of page.value) {
+        const inbox = merged.get(event.id);
+        if (
+          missingCollection(event) &&
+          inbox?.uid === event.uid &&
+          inbox.cat === 3 &&
+          inbox.memo.subject?.length
+        )
+          continue;
         merged.set(event.id, {
-          ...merged.get(event.id),
+          ...inbox,
           ...event,
           user: authors.get(event.uid),
         });
+      }
     }
     events = [...merged.values()];
     events = events
@@ -369,7 +456,9 @@ export async function readFriendsTimeline(
   }
   const page = events.sort((a, b) => b.id - a.id).slice(0, 20);
   return {
-    events: await localizePublicTimeline(page),
+    events: await localizePublicTimeline(
+      await fillMissingCollections(page, until ? undefined : user.id),
+    ),
     warning,
     cursor: page.length ? page[page.length - 1].id : undefined,
     hasMore: sourceHasMore || events.length > page.length,

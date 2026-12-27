@@ -79,6 +79,12 @@ const publicTimelineProxy: Record<string, ProxyOptions> = {
     rewrite: (path) => path.replace(/^\/public-timeline/, ""),
   },
 };
+const publicCommunityProxy: Record<string, ProxyOptions> = {
+  "/public-community": {
+    ...publicTimelineProxy["/public-timeline"],
+    rewrite: (path) => path.replace(/^\/public-community/, ""),
+  },
+};
 export default defineConfig({
   plugins: [react()],
   server: {
@@ -88,6 +94,7 @@ export default defineConfig({
       ...friendsProxy,
       ...accountProxy,
       ...publicTimelineProxy,
+      ...publicCommunityProxy,
       ...updateProxy,
     },
     watch: {
@@ -105,6 +112,7 @@ export default defineConfig({
       ...friendsProxy,
       ...accountProxy,
       ...publicTimelineProxy,
+      ...publicCommunityProxy,
       ...updateProxy,
     },
   },

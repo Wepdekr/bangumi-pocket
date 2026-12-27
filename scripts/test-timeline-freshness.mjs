@@ -41,6 +41,28 @@ await build({
   outfile: "artifacts/friends-timeline-test.js",
 });
 await build({
+  entryPoints: ["src/friends-api.ts"],
+  bundle: true,
+  format: "iife",
+  globalName: "NativeFriendsTest",
+  outfile: "artifacts/native-friends-test.js",
+  plugins: [
+    {
+      name: "native-friends",
+      setup(build) {
+        build.onResolve({ filter: /^@capacitor\/core$/ }, () => ({
+          path: "core",
+          namespace: "fixture",
+        }));
+        build.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({
+          contents:
+            "export const Capacitor={isNativePlatform:()=>true};export const CapacitorHttp={request:async options=>window.nativeFriendsHandler(options)};",
+        }));
+      },
+    },
+  ],
+});
+await build({
   stdin: {
     contents: `import React from "react"; import {createRoot} from "react-dom/client";
       import FriendsView from "./src/FriendsView"; import {syncController} from "./src/sync";
@@ -811,6 +833,119 @@ try {
       .every((call) => call.credentials === "omit"),
     true,
   );
+
+  await page.addScriptTag({ path: "artifacts/native-friends-test.js" });
+  const failures = await page.evaluate(async () => {
+    const user = { id: 123, username: "tester", nickname: "测试账号" };
+    let attempts = 0,
+      mode = "transient";
+    window.nativeFriendsHandler = async (options) => {
+      if (options.url === "https://bgm.tv/user/tester/timeline")
+        return {
+          status: 200,
+          data: '<h1><a href="/user/tester">测试账号</a></h1><div id="timeline"></div>',
+        };
+      if (!options.url.endsWith("/friendlist"))
+        return { status: 200, data: "[]" };
+      attempts++;
+      if (mode === "transient" && attempts === 1)
+        throw {
+          code: "SocketTimeoutException",
+          message: "timeout secret-token",
+        };
+      if (mode === "transient" || mode === "success")
+        return { status: 200, data: '{"friendlist":[]}' };
+      if (typeof mode === "number")
+        return { status: mode, data: "<html>failure secret-token</html>" };
+      if (mode === "malformed")
+        return { status: 200, data: "<html>unexpected secret-token</html>" };
+      throw {
+        code: mode,
+        message:
+          "failure secret-token https://example.invalid/?access_token=secret-token",
+      };
+    };
+    const result = [];
+    for (const value of [
+      "transient",
+      "success",
+      "UnknownHostException",
+      "SocketTimeoutException",
+      "SSLHandshakeException",
+      "JSONException",
+      "IOException",
+      "malformed",
+      401,
+      403,
+      429,
+      503,
+    ]) {
+      mode = value;
+      attempts = 0;
+      try {
+        const page = await NativeFriendsTest.readFriendsTimeline(
+          "secret-token",
+          user,
+        );
+        result.push({ mode, attempts, events: page.events });
+      } catch (error) {
+        result.push({ mode, attempts, message: error.message });
+      }
+    }
+    let writes = 0;
+    window.nativeFriendsHandler = async () => {
+      writes++;
+      throw { code: "SocketTimeoutException" };
+    };
+    let writeMessage;
+    try {
+      await NativeFriendsTest.setTimelineReaction(
+        "secret-token",
+        { id: 1, cat: 5 },
+        0,
+      );
+    } catch (error) {
+      writeMessage = error.message;
+    }
+    return { result, writes, writeMessage };
+  });
+  const byMode = (value) => failures.result.find((row) => row.mode === value);
+  assert.equal(byMode("transient").attempts, 2);
+  assert.deepEqual(byMode("transient").events, []);
+  assert.equal(byMode("success").attempts, 1);
+  for (const mode of [
+    "UnknownHostException",
+    "SocketTimeoutException",
+    "SSLHandshakeException",
+    "IOException",
+  ])
+    assert.equal(byMode(mode).attempts, 2);
+  assert.match(
+    byMode("UnknownHostException").message,
+    /解析动态服务地址.*好友列表/,
+  );
+  assert.match(byMode("SocketTimeoutException").message, /好友列表.*超时/);
+  assert.match(byMode("SSLHandshakeException").message, /安全连接失败/);
+  for (const mode of ["JSONException", "malformed"]) {
+    assert.equal(byMode(mode).attempts, 1);
+    assert.match(byMode(mode).message, /好友列表.*无法解析的数据/);
+  }
+  for (const code of [401, 403]) {
+    assert.equal(byMode(code).attempts, 1);
+    assert.match(byMode(code).message, /更新官方个人令牌/);
+  }
+  assert.match(byMode(429).message, /过于频繁/);
+  assert.match(byMode(503).message, /503/);
+  assert.doesNotMatch(
+    JSON.stringify(failures),
+    /secret-token|access_token|example.invalid/,
+  );
+  assert.equal(
+    failures.writes,
+    1,
+    "An uncertain reaction write must never be automatically retried",
+  );
+  assert.match(failures.writeMessage, /未获确认/);
 
   await page.setContent('<div id="root"></div>');
   await page.addScriptTag({ path: "artifacts/friend-refresh-test.js" });

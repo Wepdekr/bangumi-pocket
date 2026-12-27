@@ -91,15 +91,23 @@ export function FriendFeed({
   const [more, setMore] = useState(false);
   const [cursor, setCursor] = useState<number>();
   const [version, setVersion] = useState(0);
+  const [retryMore, setRetryMore] = useState(false);
   const generation = useRef(0);
+  const scope = `${currentUser.id}:${targetUser?.id ?? "friends"}:${targetUser?.username ?? ""}`;
+  const previousScope = useRef(scope);
   useEffect(() => {
     generation.current++;
     let active = true;
     setBusy(true);
     setError("");
     setWarning("");
-    setEvents([]);
-    setMore(false);
+    if (previousScope.current !== scope) {
+      setEvents([]);
+      setCursor(undefined);
+      setMore(false);
+      previousScope.current = scope;
+    }
+    setRetryMore(false);
     (targetUser
       ? syncController.userTimeline(targetUser)
       : syncController.friendsTimeline()
@@ -113,7 +121,10 @@ export function FriendFeed({
         }
       })
       .catch((error) => {
-        if (active) setError(error.message);
+        if (active) {
+          setRetryMore(false);
+          setError(error.message);
+        }
       })
       .finally(() => {
         if (active) setBusy(false);
@@ -121,7 +132,7 @@ export function FriendFeed({
     return () => {
       active = false;
     };
-  }, [version, lastSync, targetUser?.id, targetUser?.username]);
+  }, [version, lastSync, scope]);
   async function loadMore() {
     if (busy || !events.length || !cursor) return;
     setBusy(true);
@@ -140,6 +151,7 @@ export function FriendFeed({
       setMore(page.hasMore);
     } catch (error) {
       if (requestedGeneration !== generation.current) return;
+      setRetryMore(true);
       setError(
         error instanceof Error ? error.message : "好友动态读取失败，请重试。",
       );
@@ -205,7 +217,7 @@ export function FriendFeed({
             className="text-button"
             disabled={busy}
             onClick={() =>
-              events.length ? void loadMore() : setVersion((v) => v + 1)
+              retryMore ? void loadMore() : setVersion((v) => v + 1)
             }
           >
             重试
@@ -296,15 +308,22 @@ function FriendCard({
       className="friend-subject"
       onClick={() => open({ ...item, name_cn: item.nameCN })}
     >
-      <img
-        src={imageUrl(item.images?.medium || item.images?.large)}
-        alt=""
-        loading="lazy"
-      />
+      {(item.images?.medium || item.images?.large) && (
+        <img
+          src={imageUrl(item.images?.medium || item.images?.large)}
+          alt=""
+          loading="lazy"
+        />
+      )}
       <strong>
         {event.webSummary !== undefined
           ? item.nameCN || item.name
           : displayText(item.nameCN || item.name)}
+        {!item.images &&
+          event.webSummary !== undefined &&
+          item.nameCN &&
+          item.name &&
+          item.name !== item.nameCN && <small>{item.name}</small>}
       </strong>
       <ArrowUpRight size={15} />
     </button>
@@ -340,6 +359,11 @@ function FriendCard({
       {invalidProgress && (
         <p className="community-content">
           原站进度计数异常，暂无法确认已看数量。
+        </p>
+      )}
+      {event.cat === 3 && !event.memo.subject?.length && (
+        <p className="community-content">
+          暂时无法读取作品信息，可前往原站查看。
         </p>
       )}
       {event.memo.subject?.map((item) => (

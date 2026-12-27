@@ -4,7 +4,7 @@ import type { User } from "./types";
 import { invalidProgressCount } from "./timeline-text";
 import { displayText } from "./text";
 
-const USER_AGENT = "BangumiPocket/0.12.5 (Android; personal unofficial client)";
+const USER_AGENT = "BangumiPocket/0.12.6 (Android; personal unofficial client)";
 
 const text = (element: Element | null) =>
   element?.textContent?.replace(/\s+/g, " ").trim() || "";
@@ -31,10 +31,11 @@ function timelineTimestamp(stamp: string | null | undefined) {
 function subjectId(href: string | null) {
   if (!href) return undefined;
   const url = safeUrl(href);
-  if (!url) return;
+  if (!url || !["http:", "https:"].includes(url.protocol)) return;
   if (!["bgm.tv", "bangumi.tv", "chii.in"].includes(url.hostname)) return;
   const match = /^\/subject\/(\d+)$/.exec(url.pathname);
-  return match ? Number(match[1]) : undefined;
+  const id = Number(match?.[1]);
+  return Number.isSafeInteger(id) && id > 0 ? id : undefined;
 }
 
 function safeUrl(href: string) {
@@ -142,6 +143,30 @@ export function parsePublicTimeline(html: string, user: User): FriendEvent[] {
       };
       subjects.set(subjectID, { subject });
     }
+    // Some public collections have only a title link, with no cover card.
+    // Only inspect the action line, never links in comments or replies.
+    let inlineAction: string | undefined;
+    if (!subjects.size) {
+      const action =
+        /^(想[看读听玩]|在[看读听玩]|[看读听玩]过|搁置|抛弃)\s/.exec(
+          description,
+        )?.[1];
+      if (action) {
+        for (const link of summary.querySelectorAll(":scope > a[href]")) {
+          const id = subjectId(link.getAttribute("href"));
+          const declared = link.getAttribute("data-subject-id");
+          if (!id || (declared !== null && Number(declared) !== id)) continue;
+          const nameCN = link.getAttribute("data-subject-name-cn")?.trim();
+          const name =
+            text(link) ||
+            link.getAttribute("data-subject-name")?.trim() ||
+            nameCN;
+          if (!name) continue;
+          subjects.set(id, { subject: { id, name, nameCN } });
+          inlineAction = action;
+        }
+      }
+    }
     if (subjects.size === 1) {
       const item = [...subjects.values()][0];
       const comment = info.querySelector(".collectInfo .comment");
@@ -164,7 +189,7 @@ export function parsePublicTimeline(html: string, user: User): FriendEvent[] {
       type: chapter?.type ?? 0,
       createdAt,
       replies: 0,
-      webSummary: description,
+      webSummary: inlineAction ?? description,
       invalidProgress,
       memo: chapter
         ? { progress: { single: chapter.single } }
@@ -237,12 +262,20 @@ export function mergePublicTimeline(
         return [event.id, event] as const;
       // The server can merge repeated actions into an existing ID. Read its current
       // public text too, keeping API interaction IDs and reactions on the same row.
-      const subjects = current.memo.subject.map((item) => ({
-        ...item,
-        collectID: event.memo.subject?.find(
+      const subjects = current.memo.subject.map((item) => {
+        const previous = event.memo.subject?.find(
           (old) => old.subject.id === item.subject.id,
-        )?.collectID,
-      }));
+        );
+        return {
+          ...item,
+          subject: {
+            ...item.subject,
+            images: item.subject.images ?? previous?.subject.images,
+            type: previous?.subject.type ?? item.subject.type,
+          },
+          collectID: previous?.collectID,
+        };
+      });
       return [
         event.id,
         {
@@ -344,8 +377,11 @@ export async function localizePublicTimeline(
   );
 }
 
-export async function readPublicTimeline(user: User): Promise<FriendEvent[]> {
-  const path = `/user/${encodeURIComponent(user.username)}/timeline`;
+export async function readPublicTimeline(
+  user: User,
+  collectionsOnly = false,
+): Promise<FriendEvent[]> {
+  const path = `/user/${encodeURIComponent(user.username)}/timeline${collectionsOnly ? "?type=subject" : ""}`;
   let html: string;
   if (Capacitor.isNativePlatform()) {
     const response = await CapacitorHttp.request({

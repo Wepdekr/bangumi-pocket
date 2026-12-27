@@ -1,10 +1,12 @@
 import { displayText } from "./text";
 import { useEffect, useState } from "react";
 import { ArrowUpRight, LoaderCircle, RefreshCw, Star } from "lucide-react";
-import { communityPage } from "./community-api";
+import { communityPage, communityPath } from "./community-api";
 import type {
+  CommunityCursor,
   CommunityItem,
   CommunityKind,
+  CommunityPage,
   SubjectComment,
   SubjectReview,
 } from "./community-api";
@@ -24,7 +26,9 @@ export default function CommentsTab({
         <h2>听听大家怎么说</h2>
         <button
           className="text-button"
-          onClick={() => openWebsite(`https://bgm.tv/subject/${id}`)}
+          onClick={() =>
+            openWebsite(`https://bgm.tv${communityPath(id, kind)}`)
+          }
         >
           原站 <ArrowUpRight size={14} />
         </button>
@@ -69,21 +73,21 @@ function CommentFeed({
   openWebsite: (url: string) => void;
 }) {
   const [items, setItems] = useState<CommunityItem[]>([]);
-  const [total, setTotal] = useState(0);
-  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState<CommunityPage>();
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
+  const [retryPage, setRetryPage] = useState<CommunityCursor>();
   const [version, setVersion] = useState(0);
   useEffect(() => {
     let active = true;
     setBusy(true);
     setError("");
+    setRetryPage(undefined);
     communityPage(id, kind)
       .then((page) => {
         if (!active) return;
         setItems(page.data);
-        setTotal(page.total);
-        setOffset(page.data.length);
+        setPage(page);
       })
       .catch((error) => {
         if (active)
@@ -98,20 +102,18 @@ function CommentFeed({
       active = false;
     };
   }, [id, kind, version]);
-  async function more() {
+  async function more(cursor: CommunityCursor) {
     if (busy) return;
     setBusy(true);
     setError("");
     try {
-      const page = await communityPage(id, kind, offset);
-      if (!page.data.length && offset < page.total)
-        throw new Error("评论列表发生变化，请刷新后重试。");
+      const page = await communityPage(id, kind, cursor);
       setItems((old) => [
         ...new Map([...old, ...page.data].map((row) => [row.id, row])).values(),
       ]);
-      setOffset(offset + page.data.length);
-      setTotal(page.total);
+      setPage(page);
     } catch (error) {
+      setRetryPage(cursor);
       setError(
         error instanceof Error ? error.message : "评论加载失败，请重试。",
       );
@@ -127,16 +129,16 @@ function CommentFeed({
         <span>
           {busy && !items.length
             ? "正在读取…"
-            : `共 ${total.toLocaleString()} 条${kind === "comments" ? "短评" : "长评"}`}
+            : page?.total != null
+              ? `共 ${page.total.toLocaleString()} 条${kind === "comments" ? "短评" : "长评"}`
+              : page?.source === "web"
+                ? "来自原站"
+                : ""}
         </span>
         <button
           aria-label="刷新评论"
           disabled={busy}
-          onClick={() => {
-            setItems([]);
-            setOffset(0);
-            setVersion((v) => v + 1);
-          }}
+          onClick={() => setVersion((v) => v + 1)}
         >
           <RefreshCw size={15} />
         </button>
@@ -157,7 +159,9 @@ function CommentFeed({
               />
               <div>
                 <strong>
-                  {displayText(row.user.nickname || row.user.username)}
+                  {page?.source === "web"
+                    ? row.user.nickname || row.user.username
+                    : displayText(row.user.nickname || row.user.username)}
                 </strong>
                 <small>
                   {date(
@@ -176,13 +180,22 @@ function CommentFeed({
             </header>
             {kind === "comments" ? (
               <p className="community-content">
-                {displayText(comment.comment)}
+                {page?.source === "web"
+                  ? comment.comment
+                  : displayText(comment.comment)}
               </p>
             ) : (
               <>
-                <h3>{displayText(review.entry.title)}</h3>
+                <h3>
+                  {page?.source === "web"
+                    ? review.entry.title
+                    : displayText(review.entry.title)}
+                </h3>
                 <p className="community-content">
-                  {displayText(review.entry.summary) || "这篇长评暂无摘要。"}
+                  {(page?.source === "web"
+                    ? review.entry.summary
+                    : displayText(review.entry.summary)) ||
+                    "这篇长评暂无摘要。"}
                 </p>
                 <button
                   className="text-button"
@@ -211,23 +224,23 @@ function CommentFeed({
             className="text-button"
             disabled={busy}
             onClick={() =>
-              items.length ? void more() : setVersion((v) => v + 1)
+              retryPage ? void more(retryPage) : setVersion((v) => v + 1)
             }
           >
             重试
           </button>
         </div>
       )}
-      {!busy && !error && !items.length && (
+      {!busy && !error && page && !items.length && (
         <p className="community-empty">
           暂时还没有{kind === "comments" ? "短评" : "长评"}。
         </p>
       )}
-      {items.length > 0 && offset < total && !error && (
+      {page?.next && !error && (
         <button
           className="load-more"
           disabled={busy}
-          onClick={() => void more()}
+          onClick={() => page.next && void more(page.next)}
         >
           加载更多{kind === "comments" ? "短评" : "长评"}
         </button>

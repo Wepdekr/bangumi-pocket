@@ -7,6 +7,29 @@ const page = await browser.newPage({
   isMobile: true,
   hasTouch: true,
 });
+async function refreshFeed(container = page, label = "刷新") {
+  const request = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return (
+      request.method() === "GET" &&
+      (container === page
+        ? url.pathname.endsWith("/friends-api/friendlist")
+        : /\/friends-api\/users\/[^/]+\/timeline$/.test(url.pathname) &&
+          !url.searchParams.has("until"))
+    );
+  });
+  await container.getByRole("button", { name: label, exact: true }).click();
+  await request;
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      ),
+  );
+  await page.waitForFunction(
+    () => !document.querySelector('.friends-feed[aria-busy="true"]'),
+  );
+}
 const browse = JSON.parse(
   await fs.readFile("tests/fixtures/browse.json", "utf8"),
 );
@@ -25,6 +48,9 @@ let personalFailure = false;
 let wrongUser = false;
 let anomalousProgress = false;
 let singleEpisodeLayout = false;
+let missingSubjects = false;
+let networkFaults = 0;
+let friendlistReads = 0;
 const personalRequests = [];
 let reactions = [
   { value: 0, users: [{ id: 88, username: "friend", nickname: "我的好友" }] },
@@ -49,6 +75,17 @@ await page.route("**/public-timeline/**", (route) => {
   if (publicFailure) return route.fulfill({ status: 503, body: "Unavailable" });
   const row = (id, description, withSubject = false) =>
     `<li id="tml_${id}"><span class="info_full">${description}${withSubject ? '<div class="card"><p class="title"><a href="https://bgm.tv/subject/9999">接口缺失作品</a></p></div>' : ""}<div class="post_actions date"><span title="2026-10-17 09:39">刚刚</span></div></span></li>`;
+  if (missingSubjects && username === "friend")
+    return route.fulfill({
+      contentType: "text/html",
+      body: `<h1><a href="/user/friend">好友</a></h1><div id="timeline"><ul>
+        ${row(202, '在玩 <a href="https://bgm.tv/subject/9998" data-subject-id="9998" data-subject-name-cn="游戏 &amp; 测试">Game A</a><div class="collectInfo"><div class="comment"><span class="starlight stars8"></span>新短评 &amp;amp; 保留</div></div>')}
+        ${row(201, '想读 <a href="/subject/9997">没有短评的书</a>')}
+        ${row(200, '在玩 <a href="https://untrusted.invalid/subject/9996">外站作品</a>')}
+        ${row(199, '在玩 <a href="/subject/9996" data-subject-id="1">错误作品</a>')}
+        ${row(198, '在玩 <a href="/subject/9995">仅在原站</a>')}
+      </ul></div>`,
+    });
   return route.fulfill({
     contentType: "text/html",
     body: `<h1><a href="/user/${username}">测试账号</a></h1><div id="timeline"><ul>${empty || personalEmpty || username === "friend" ? "" : row(12, "重复的个人动态") + (webExtra ? row(502, "完成了 接口缺失作品 2 of 12 话", true) + row(501, "在看 接口缺失作品", true) : "") + (anomalousProgress ? row(503, '完成了 <a class="l" href="https://bgm.tv/subject/9999">接口缺失作品</a> 12 of 8 话', true) : "") + (singleEpisodeLayout ? row(504, '看过 <a class="l" href="https://bgm.tv/subject/ep/1234">ep.4 第一段／第二段 &amp;amp; 第三段</a>', true) : "")}</ul></div>`,
@@ -84,6 +121,13 @@ await page.route("https://api.bgm.tv/**", (route) => {
 });
 await page.route("**/friends-api/**", (route) => {
   const url = new URL(route.request().url());
+  if (url.pathname.endsWith("/friendlist")) {
+    friendlistReads++;
+    if (networkFaults > 0) {
+      networkFaults--;
+      return route.abort("connectionreset");
+    }
+  }
   assert.equal(
     route.request().headers().authorization,
     "Bearer test-friends-token",
@@ -120,6 +164,17 @@ await page.route("**/friends-api/**", (route) => {
     personalRequests.push(url.pathname + url.search);
     if (personalFailure) return route.fulfill({ status: 503, json: {} });
     const isOwn = url.pathname.includes("/tester/");
+    if (missingSubjects && !isOwn)
+      return route.fulfill({
+        json: [202, 201, 200, 199].map((id) => ({
+          ...own,
+          id,
+          uid: 88,
+          cat: 3,
+          type: id === 201 ? 1 : 12,
+          memo: { subject: [] },
+        })),
+      });
     const event = isOwn
       ? own
       : {
@@ -413,7 +468,7 @@ try {
   await page.getByText("卷数：3 / 10", { exact: true }).waitFor();
   await page.getByText("卷数：2", { exact: true }).waitFor();
   webExtra = true;
-  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await refreshFeed(page, "刷新");
   await page
     .getByText("完成了 接口缺失作品 2 of 12 话", { exact: true })
     .waitFor();
@@ -432,7 +487,7 @@ try {
     0,
   );
   publicFailure = true;
-  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await refreshFeed(page, "刷新");
   await page
     .getByText("部分个人动态暂时无法核对，可稍后刷新或查看原站时间线。", {
       exact: true,
@@ -441,11 +496,11 @@ try {
   await page.getByText("好友的评价", { exact: true }).waitFor();
   publicFailure = false;
   webExtra = false;
-  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await refreshFeed(page, "刷新");
   await page.getByText("好友的评价", { exact: true }).waitFor();
   await page.getByText("我自己的动态", { exact: true }).waitFor();
   anomalousProgress = true;
-  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await refreshFeed(page, "刷新");
   const invalidWarning = "原站进度计数异常，暂无法确认已看数量。";
   await page.getByText(invalidWarning, { exact: true }).first().waitFor();
   assert.equal(
@@ -478,7 +533,7 @@ try {
   await invalidTimeline.waitFor({ state: "detached" });
   anomalousProgress = false;
   singleEpisodeLayout = true;
-  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await refreshFeed(page, "刷新");
   const ownSingle = page
     .locator(".friend-card")
     .filter({ hasText: "查看我的时间线" })
@@ -530,7 +585,7 @@ try {
     .click();
   await personalSingle.waitFor({ state: "detached" });
   singleEpisodeLayout = false;
-  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await refreshFeed(page, "刷新");
   await page.getByText("好友的评价", { exact: true }).waitFor();
   const card = page.locator(".friend-card").filter({ hasText: "好友的评价" });
   await card.getByText("1 人互动", { exact: true }).waitFor();
@@ -688,6 +743,9 @@ try {
     .getByRole("button", { name: "加载更多动态", exact: true })
     .click();
   await friendTimeline.getByText("更早的个人动态", { exact: true }).waitFor();
+  const retainedPersonal = await friendTimeline
+    .locator(".friend-card")
+    .allTextContents();
   assert.match(personalRequests.at(-1), /until=10/);
   await friendTimeline
     .getByRole("button", { name: "加载更多动态", exact: true })
@@ -715,32 +773,28 @@ try {
   );
   await friendTimeline.getByText("更早的个人动态", { exact: true }).waitFor();
   personalFailure = true;
-  await friendTimeline
-    .getByRole("button", { name: "刷新", exact: true })
-    .click();
+  await refreshFeed(friendTimeline, "刷新");
   await friendTimeline.getByRole("alert").waitFor();
   personalFailure = false;
   wrongUser = true;
-  await friendTimeline
-    .getByRole("button", { name: "重试", exact: true })
-    .click();
+  await refreshFeed(friendTimeline, "重试");
   await friendTimeline
     .getByRole("alert")
     .filter({ hasText: "接口返回的时间线与用户不一致，请刷新重试。" })
     .waitFor();
-  assert.equal(await friendTimeline.locator(".friend-card").count(), 0);
+  assert.deepEqual(
+    await friendTimeline.locator(".friend-card").allTextContents(),
+    retainedPersonal,
+    "An invalid identity response must not replace the previously verified timeline",
+  );
   wrongUser = false;
   personalEmpty = true;
-  await friendTimeline
-    .getByRole("button", { name: "重试", exact: true })
-    .click();
+  await refreshFeed(friendTimeline, "重试");
   await friendTimeline
     .getByText("还没有可显示的动态。", { exact: true })
     .waitFor();
   personalEmpty = false;
-  await friendTimeline
-    .getByRole("button", { name: "刷新", exact: true })
-    .click();
+  await refreshFeed(friendTimeline, "刷新");
   await friendTimeline.getByText("好友的评价", { exact: true }).waitFor();
   await page.setViewportSize({ width: 320, height: 740 });
   assert.equal(
@@ -763,13 +817,81 @@ try {
     .getByRole("button", { name: "返回动态", exact: true })
     .click();
   await friendTimeline.waitFor({ state: "detached" });
+  missingSubjects = true;
+  const reads = publicRequests;
+  await refreshFeed(page);
+  assert.equal(
+    publicRequests - reads,
+    2,
+    "Only one extra public lookup per affected friend",
+  );
+  const verifySubjects = async (container) => {
+    const game = container
+      .locator(".friend-card")
+      .filter({ hasText: "Game A" });
+    assert.equal(await game.locator(".friend-action").innerText(), "在玩");
+    assert.equal(await game.locator(".friend-subject img").count(), 0);
+    assert.match(await game.innerText(), /游戏 & 测试/);
+    assert.match(await game.innerText(), /新短评 &amp; 保留/);
+    assert.match(await game.innerText(), /8 \/ 10/);
+    assert.equal(await game.getByText("发表情").count(), 0);
+    assert.equal(
+      await container.getByRole("button", { name: "没有短评的书" }).count(),
+      1,
+    );
+    assert.equal(await container.getByText(/暂时无法读取作品信息/).count(), 2);
+    assert.equal(
+      await container
+        .locator(".friend-subject")
+        .filter({ hasText: /外站作品|错误作品/ })
+        .count(),
+      0,
+    );
+  };
+  await verifySubjects(page);
+  assert.equal(await page.getByText("仅在原站").count(), 0);
+  await page
+    .locator(".friend-card")
+    .filter({ hasText: "Game A" })
+    .getByText("查看好友时间线")
+    .click();
+  await friendTimeline.getByText("Game A", { exact: true }).waitFor();
+  await verifySubjects(friendTimeline);
+  await friendTimeline
+    .getByRole("button", { name: "返回动态", exact: true })
+    .click();
+  await friendTimeline.waitFor({ state: "detached" });
+  missingSubjects = false;
+  await refreshFeed(page);
+  const visibleBeforeFailure = await page.locator(".friend-card").count();
+  const readsBeforeFailure = friendlistReads;
+  networkFaults = 2;
+  await refreshFeed(page, "刷新");
+  await page.getByRole("alert").waitFor();
+  assert.match(
+    await page.getByRole("alert").innerText(),
+    /无法连接动态服务（好友列表）/,
+  );
+  assert.equal(friendlistReads - readsBeforeFailure, 2);
+  assert.equal(
+    await page.locator(".friend-card").count(),
+    visibleBeforeFailure,
+    "A failed refresh must retain visible activity",
+  );
+  await refreshFeed(page, "重试");
+  await page.getByRole("alert").waitFor({ state: "detached" });
+  assert.equal(
+    requests.at(-1),
+    null,
+    "Retry after a failed refresh must fetch the newest page, not older activity",
+  );
   expired = true;
-  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await refreshFeed(page, "刷新");
   await page.getByRole("alert").waitFor();
   assert.match(await page.getByRole("alert").innerText(), /更新官方个人令牌/);
   expired = false;
   noFriends = true;
-  await page.getByRole("button", { name: "重试", exact: true }).click();
+  await refreshFeed(page, "重试");
   await page.getByText("我自己的动态", { exact: true }).waitFor();
   assert.equal(
     await page.locator(".friend-card").count(),
@@ -777,12 +899,12 @@ try {
     "Own activity must remain visible without friends",
   );
   empty = true;
-  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await refreshFeed(page, "刷新");
   await page
     .getByText("你和好友暂时还没有动态，过一会儿再来看看吧。", { exact: true })
     .waitFor();
   empty = false;
-  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await refreshFeed(page, "刷新");
   await myCard
     .getByRole("button", { name: "查看我的时间线", exact: true })
     .click();

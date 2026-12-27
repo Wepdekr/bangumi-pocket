@@ -13,6 +13,7 @@ const browse = JSON.parse(
 const subject = browse.data[0];
 let fail = false;
 let empty = false;
+let publicAvailable = false;
 const errors = [];
 const calls = [];
 page.on("pageerror", (error) => errors.push(error.message));
@@ -41,7 +42,7 @@ await page.route("**/community-api/**", (route) => {
   )
     return route.fulfill({ json: { data: [], total: 0 } });
   calls.push(url.pathname);
-  if (fail) return route.fulfill({ status: 503, json: {} });
+  if (fail) return route.fulfill({ status: 502, body: "Bad Gateway" });
   if (empty) return route.fulfill({ json: { total: 0, data: [] } });
   const user = { id: 1, username: "reader", nickname: "读者" };
   const offset = Number(url.searchParams.get("offset"));
@@ -89,6 +90,24 @@ await page.route("**/community-api/**", (route) => {
         },
   });
 });
+await page.route("**/public-community/**", (route) => {
+  const url = new URL(route.request().url());
+  assert.equal(route.request().headers().authorization, undefined);
+  assert.equal(route.request().headers().cookie, undefined);
+  if (!publicAvailable)
+    return route.fulfill({ status: 503, body: "Unavailable" });
+  const isReview = url.pathname.endsWith("/reviews");
+  const pageNumber = Number(url.searchParams.get("page") || 1);
+  const path = `/subject/${subject.id}`;
+  const kind = isReview ? "reviews" : "comments";
+  const content = isReview
+    ? '<div id="entry_list"><div class="item" data-item-user="reader"><div class="entry"><h2 class="title"><a href="/blog/999">原站长评</a></h2><div class="content">摘要</div><div class="time"><a href="/user/reader">读者</a> · 2026-12-1 15:00 · <a href="/blog/999">3 回复</a></div></div></div></div>'
+    : `<div id="comment_box"><div class="item" data-item-user="reader"><div class="text"><a href="/user/reader" class="l">读者</a><span class="starlight stars8"></span><p class="comment">原站第 ${pageNumber} 页 &amp;amp; 短评</p><div class="likes_grid" id="likes_grid_${pageNumber}"></div></div></div></div><div class="page_inner"><strong class="p_cur">${pageNumber}</strong>${pageNumber === 1 ? '<a class="p" href="?page=2">2</a>' : ""}</div>`;
+  return route.fulfill({
+    contentType: "text/html",
+    body: `<div id="headerSubject"><h1><a href="${path}">作品</a></h1><div class="subjectNav"><a class="focus" href="${path}/${kind}">评论</a></div></div><div id="columnInSubjectA">${content}</div>`,
+  });
+});
 try {
   await page.goto("http://localhost:5173");
   await page.locator(".hero h2").waitFor();
@@ -132,16 +151,43 @@ try {
   await popup.close();
   fail = true;
   await page.getByRole("button", { name: "刷新评论", exact: true }).click();
-  await page.getByRole("alert").waitFor();
+  await page.getByRole("alert").getByText(/502/).waitFor();
+  assert.equal(await page.getByText("一篇长评", { exact: true }).count(), 1);
+  assert.equal(await page.getByText("共 0 条长评", { exact: true }).count(), 0);
   fail = false;
   await page.getByRole("button", { name: "重试", exact: true }).click();
-  await page.getByText("一篇长评", { exact: true }).waitFor();
+  await page.getByRole("alert").waitFor({ state: "hidden" });
   empty = true;
   await page.getByRole("button", { name: "刷新评论", exact: true }).click();
   await page.getByText("暂时还没有长评。", { exact: true }).waitFor();
+  assert.equal(await page.getByText("共 0 条长评", { exact: true }).count(), 1);
+  fail = true;
+  await page.getByRole("button", { name: "短评", exact: true }).click();
+  await page.getByRole("alert").getByText(/502/).waitFor();
+  assert.equal(await page.getByText("共 0 条短评", { exact: true }).count(), 0);
+  assert.equal(
+    await page.getByText("暂时还没有短评。", { exact: true }).count(),
+    0,
+  );
+  publicAvailable = true;
+  await page.getByRole("button", { name: "重试", exact: true }).click();
+  await page.getByText("原站第 1 页 &amp; 短评", { exact: true }).waitFor();
+  assert.equal(await page.getByText("来自原站", { exact: true }).count(), 1);
+  await page.getByRole("button", { name: "加载更多短评", exact: true }).click();
+  await page.getByText("原站第 2 页 &amp; 短评", { exact: true }).waitFor();
+  assert.equal(await page.locator(".community-card").count(), 2);
+  assert.equal(
+    await page
+      .getByRole("button", { name: "加载更多短评", exact: true })
+      .count(),
+    0,
+  );
+  await page.getByRole("button", { name: "长评", exact: true }).click();
+  await page.getByText("原站长评", { exact: true }).waitFor();
+  assert.equal(await page.getByText("3 条回复", { exact: true }).count(), 1);
   assert.deepEqual(errors, []);
   console.log(
-    "PASS: lazy loading, short comments, pagination, safe text rendering, long reviews, narrow layout and retry.",
+    "PASS: lazy loading, short comments, pagination, safe text rendering, long reviews, narrow layout, 502 recovery, original-site pagination and retry.",
   );
 } finally {
   await browser.close();
